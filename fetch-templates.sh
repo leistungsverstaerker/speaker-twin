@@ -13,7 +13,7 @@ DEST="$DIR/templates"; REPLACE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --replace) REPLACE=1; shift ;;
-    --dest) DEST="$2"; shift 2 ;;
+    --dest) [ $# -ge 2 ] || { echo "--dest needs a value" >&2; exit 2; }; DEST="$2"; shift 2 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done

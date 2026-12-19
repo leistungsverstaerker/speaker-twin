@@ -5,7 +5,7 @@ through mpv to the default PipeWire output.
 It answers with recorded responses of your own WiiM device (./templates, created by ./fetch-templates.sh)
 and replaces that device's identity (uuid, MAC, name, IP) with this PC's. Unofficial, not affiliated with WiiM/Linkplay.
 Runtime data (log, TLS certificate, volume, event subscriptions) lives in ./state."""
-import hashlib, html, json, os, re, socket, ssl, subprocess, sys, threading, time, uuid
+import fcntl, hashlib, html, ipaddress, json, os, re, socket, ssl, struct, subprocess, sys, threading, time, uuid
 import urllib.parse, urllib.request, xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
@@ -16,7 +16,7 @@ STATE = os.path.join(BASE, "state")
 NAME = os.environ.get("SPEAKER_TWIN_NAME") or socket.gethostname()
 UPNP_PORT = 59152
 HTTPS_PORT = int(os.environ.get("SPEAKER_TWIN_HTTPS", "443"))
-MPV_SOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "speaker-twin-mpv.sock")
+MPV_SOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or STATE, "speaker-twin-mpv.sock")
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════════════════
@@ -44,12 +44,12 @@ def template_identity():
     ip = next((st.get(k) for k in ("eth0", "apcli0") if st.get(k) not in (None, "", "0.0.0.0")), "")
     return {"udn": udn.group(1) if udn else "", "uuid": st.get("uuid", ""), "ssid": st.get("ssid", ""),
             "name": fn.group(1) if fn else st.get("DeviceName", ""), "ip": ip,
-            "macs": [st.get(k, "") for k in ("MAC", "BTMAC", "ETH_MAC", "STA_MAC")]}
+            "macs": [st.get(k, "") for k in ("MAC", "BTMAC", "ETH_MAC", "STA_MAC")], "ap_mac": st.get("AP_MAC", "")}
 
 
 TI = template_identity()
 # Real WiiM device that new read-only answers are fetched from: default = the template device
-SOURCE = os.environ.get("SPEAKER_TWIN_SOURCE", TI["ip"] or "192.168.1.1")
+SOURCE = os.environ.get("SPEAKER_TWIN_SOURCE") or TI["ip"] or "192.168.1.1"
 
 
 def own_ip():
@@ -61,14 +61,22 @@ IP = own_ip()
 
 
 def own_mac():
-    # MAC of the interface that carries IP (ip -o -4 addr)
+    # MAC of the interface that carries IP (SIOCGIFADDR per interface; no external tools needed)
+    sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        for line in subprocess.run(["ip", "-o", "-4", "addr"], capture_output=True, text=True).stdout.splitlines():
-            f = line.split()
-            if f[3].split("/")[0] == IP:
-                return open(f"/sys/class/net/{f[1]}/address").read().strip().upper()
-    except Exception: pass
-    return "02:00:00:00:00:44"
+        for ifn in sorted(os.listdir("/sys/class/net")):
+            try:
+                a = fcntl.ioctl(sk.fileno(), 0x8915, struct.pack("256s", ifn.encode()[:15]))
+                if socket.inet_ntoa(a[20:24]) == IP:
+                    return open(f"/sys/class/net/{ifn}/address").read().strip().upper()
+            except OSError:
+                continue
+    finally:
+        sk.close()
+    # fallback: stable, locally administered MAC derived from /etc/machine-id
+    try: h = hashlib.sha1(open("/etc/machine-id").read().strip().encode()).hexdigest()
+    except Exception: h = hashlib.sha1(socket.gethostname().encode()).hexdigest()
+    return "02:" + ":".join(h[i:i + 2] for i in range(0, 10, 2)).upper()
 
 
 MAC = own_mac()
@@ -84,30 +92,35 @@ LOG_FILE = os.path.join(STATE, "speaker-twin.log")
 LOG_MAX = 5 * 1024 * 1024          # above 5 MB → .log.1 (one generation)
 LOG = open(LOG_FILE, "a", buffering=1, encoding="utf-8")
 LOG_LOCK = threading.Lock()
+CTRL = re.compile(r"[\x00-\x1f\x7f]")   # control characters are escaped in the log
 
 
 def log(*a):
     global LOG
     with LOG_LOCK:
-        t = " ".join(str(x) for x in a)[:4000].replace("\r", "\\r").replace("\n", "\\n")
+        t = CTRL.sub(lambda m: "\\x%02x" % ord(m.group()), " ".join(str(x) for x in a)[:4000])
         LOG.write(time.strftime("%Y-%m-%d %H:%M:%S ") + t + "\n")
         if LOG.tell() > LOG_MAX:
             LOG.close(); os.replace(LOG_FILE, LOG_FILE + ".1")
             LOG = open(LOG_FILE, "a", buffering=1, encoding="utf-8")
 
 
-# Template identity (from template_identity) → ours; empty/zero values are skipped
-SUBST = [(TI["udn"], UUIDD), (TI["uuid"], UUID24), (TI["ssid"], NAME), (TI["ip"], IP),
-         (f"<friendlyName>{TI['name']}<", f"<friendlyName>{NAME}<")]
+# Template identity (from template_identity) → ours. IPs are replaced only as whole addresses, short names not at all.
+_SUBST = [(TI["udn"], UUIDD), (TI["uuid"], UUID24), (f"<friendlyName>{TI['name']}<", f"<friendlyName>{NAME}<")]
+if len(TI["ssid"]) >= 6: _SUBST.append((TI["ssid"], NAME))
 for _x in TI["macs"]:
     if _x and _x.strip("0:"):
-        SUBST += [(_x.upper(), MAC), (_x.lower(), MAC.lower())]
-SUBST = [(a, b) for a, b in SUBST if a and a not in ("0.0.0.0", "<friendlyName><")]
+        _SUBST += [(_x.upper(), MAC), (_x.lower(), MAC.lower())]
+if TI["ap_mac"].strip("0:"):
+    _SUBST += [(TI["ap_mac"].upper(), "00:00:00:00:00:00"), (TI["ap_mac"].lower(), "00:00:00:00:00:00")]
+SUBST = [(re.compile(re.escape(a)), b) for a, b in _SUBST if a and a != "<friendlyName><"]
+if TI["ip"]:
+    SUBST.append((re.compile(r"(?<![\d.])" + re.escape(TI["ip"]) + r"(?![\d])"), IP))
 
 
 def patch(s):
-    for a, b in SUBST:
-        s = s.replace(a, b)
+    for rx, b in SUBST:
+        s = rx.sub(lambda m: b, s)
     return s
 
 
@@ -118,6 +131,8 @@ def tread(name):
 STATUS = json.loads(tread("getStatusEx.json"))
 STATUS.update({"DeviceName": NAME, "GroupName": NAME, "ssid": NAME, "max_volume": "100", "eth0": IP, "ETH_MAC": MAC,
                "BleRemoteControl": "0", "BleRemoteConnected": "0", "VersionUpdate": "0", "NewVer": "0"})
+for _k in ("AP_MAC", "essid"):   # Wi-Fi access point of the template device: not ours to publish
+    if _k in STATUS: STATUS[_k] = "00:00:00:00:00:00" if _k == "AP_MAC" else ""
 
 # ---------------------------------------------------------------- state + player
 DIDL_EMPTY = ('<?xml version="1.0" encoding="UTF-8"?><DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" '
@@ -171,8 +186,9 @@ class Mpv:
                                    "--ao=pipewire,pulse,alsa", "--idle=yes", "--no-video", "--no-terminal", "--keep-open=no",
                                    f"--input-ipc-server={MPV_SOCK}", f"--volume={S.vol}", "--volume-max=100",
                                    "--cache=yes", "--demuxer-max-bytes=8MiB"],
-                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                  preexec_fn=lambda: __import__("ctypes").CDLL("libc.so.6").prctl(1, 15))  # PR_SET_PDEATHSIG
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # no PDEATHSIG: it would fire when the (short-lived) starting thread ends; systemd's
+        # KillMode=control-group and main()'s finally clean up mpv
         for _ in range(50):
             if os.path.exists(MPV_SOCK): break
             time.sleep(0.1)
@@ -205,11 +221,31 @@ MPV = Mpv()
 
 
 ALLOWED_URL = re.compile(r"^https?://[^\s]+$", re.I)
+_HOST_OK = {}
+
+
+def url_ok(url):
+    """Only http(s) URLs whose host is not loopback/link-local/unspecified/multicast (this PC's LAN IP is allowed:
+    the WiiM Home desktop app serves local music from it). mpv itself may still follow .m3u/.pls entries."""
+    if not ALLOWED_URL.match(url or ""): return False
+    try: host = urlparse(url).hostname
+    except ValueError: return False
+    if not host: return False
+    if host not in _HOST_OK:
+        try:
+            addrs = {ai[4][0] for ai in socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)}
+            bad = any(a.is_loopback or a.is_link_local or a.is_unspecified or a.is_multicast
+                      for a in (ipaddress.ip_address(x.split("%")[0]) for x in addrs))
+        except Exception:
+            bad = False   # unresolvable now: let mpv try (and fail)
+        if len(_HOST_OK) > 1000: _HOST_OK.clear()
+        _HOST_OK[host] = not bad
+    return _HOST_OK[host]
 
 
 def play_url(url, meta=None, start=0):
-    if not ALLOWED_URL.match(url or ""):
-        log("REJECTED (http/https only)", repr(url)[:200]); return
+    if not url_ok(url):
+        log("REJECTED URL", repr(url)[:200]); return
     S.icy = None
     with S.lock:
         S.uri = url; S.meta = meta or S.meta; S.transport = "TRANSITIONING"
@@ -301,9 +337,35 @@ def soap_ok(svc, act, body=""):
             f'{body}</u:{act}Response></s:Body></s:Envelope>')
 
 
+MAX_META = 64 * 1024
+
+
+def meta_ok(md):
+    """Track metadata (DIDL-Lite) as sent by the app; oversized metadata is dropped."""
+    return md if md and len(md) <= MAX_META else DIDL_EMPTY
+
+
 def didl_field(didl, tag):
-    m = re.search(rf"<{tag}[^>]*>(.*?)</{tag}>", html.unescape(didl or ""), re.S)
+    m = re.search(rf"<{tag}(?:\s[^>]*)?>([^<]*)</{tag}>", html.unescape(didl or ""))
     return m.group(1).strip() if m else ""
+
+
+class UPnPError(Exception):
+    def __init__(self, code, desc):
+        super().__init__(desc); self.code, self.desc = code, desc
+
+
+def soap_fault(code, desc):
+    return ('<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><s:Fault><faultcode>s:Client</faultcode>'
+            '<faultstring>UPnPError</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0">'
+            f'<errorCode>{code}</errorCode><errorDescription>{html.escape(desc)}</errorDescription></UPnPError>'
+            '</detail></s:Fault></s:Body></s:Envelope>')
+
+
+def to_int(v, default, lo, hi):
+    try: return max(lo, min(hi, int(float(v))))
+    except (TypeError, ValueError, OverflowError): return default
 
 
 def status_json():
@@ -316,6 +378,8 @@ QUEUE_ACTS = ("CreateQueue", "ReplaceQueue", "AppendQueue", "AppendTracksInQueue
 # Accounts: never fetched from the real device or stored (contain access tokens). Radio Paradise works anonymously.
 USER_INFO = {"RadioParadise2": {"anonUserId": "0", "clientId": "33"}, "WiiMRadio": {}}
 SECRET_ACT = re.compile(r"User|Login|Logout|Account|Token|Auth|Passw|Regist|Bind|Secret", re.I)
+# same filter as fetch-templates.sh: never store or pass on answers that look like account data
+SECRET_DATA = re.compile(r'access_?token|refresh_?token|"secret"|password|"email"|@[a-z0-9-]+\.[a-z]{2,}', re.I)
 MAX_TEMPLATES = 300
 
 
@@ -335,7 +399,7 @@ def upnp_action(svc, act, args):
         if act == "GetMute":
             return soap_ok(svc, act, f"<CurrentMute>{S.mute}</CurrentMute>")
         if act == "SetVolume":
-            S.vol = max(0, min(100, int(args.get("DesiredVolume", S.vol))))
+            S.vol = to_int(args.get("DesiredVolume"), S.vol, 0, 100)
             MPV.cmd("set_property", "volume", 0 if S.mute else S.vol); notify_rcs(); return soap_ok(svc, act)
         if act == "SetMute":
             S.mute = 1 if str(args.get("DesiredMute", "0")) in ("1", "true", "True") else 0
@@ -363,9 +427,11 @@ def upnp_action(svc, act, args):
                 x = set_tag(x, t, v)
             return x
         if act == "SetAVTransportURI":
-            if not ALLOWED_URL.match(args.get("CurrentURI", "")):
-                log("REJECTED (http/https only)", repr(args.get("CurrentURI", ""))[:200]); return soap_ok(svc, act)
-            S.uri = args.get("CurrentURI", ""); S.meta = args.get("CurrentURIMetaData") or DIDL_EMPTY
+            if not url_ok(args.get("CurrentURI", "")):
+                log("REJECTED URL", repr(args.get("CurrentURI", ""))[:200])
+                S.uri = ""; S.queue = []; S.index = 0; S.transport = "STOPPED"
+                raise UPnPError(716, "Resource not found")
+            S.uri = args.get("CurrentURI", ""); S.meta = meta_ok(args.get("CurrentURIMetaData"))
             S.queue = [(S.uri, S.meta)]; S.index = 1; S.medium = "UPNP"; S.source = ""; S.transport = "STOPPED"
             return soap_ok(svc, act)
         if act == "Play":
@@ -379,7 +445,8 @@ def upnp_action(svc, act, args):
         if act == "Stop":
             MPV.cmd("stop"); S.transport = "STOPPED"; notify_avt(); return soap_ok(svc, act)
         if act == "Seek":
-            tgt = args.get("Target", "0"); p = sum(int(float(x)) * f for x, f in zip(reversed(tgt.split(":")), (1, 60, 3600)))
+            tgt = args.get("Target", "0")
+            p = sum(to_int(x, 0, 0, 10 ** 6) * f for x, f in zip(reversed(tgt.split(":")[-3:]), (1, 60, 3600)))
             MPV.cmd("seek", p, "absolute"); return soap_ok(svc, act)
         if act in ("Next", "Previous"):
             if S.queue:
@@ -389,12 +456,12 @@ def upnp_action(svc, act, args):
         if act in ("SetPlayMode", "SetQueueLoopMode"):
             v = str(args.get("LoopMode", args.get("NewPlayMode", "")))
             modes = {"NORMAL": 4, "REPEAT_ALL": 0, "REPEAT_ONE": 1, "SHUFFLE": 3, "SHUFFLE_NOREPEAT": 3}
-            S.loop = int(v) if v.isdigit() else modes.get(v.upper(), S.loop)
+            S.loop = to_int(v, S.loop, 0, 5) if v.isdigit() else modes.get(v.upper(), S.loop)
             return soap_ok(svc, act)
         if act == "GetQueueLoopMode":
             return soap_ok(svc, act, f"<LoopMode>{S.loop}</LoopMode>")
         if act == "PlayQueueWithIndex":
-            i = int(args.get("Index", 1) or 1)
+            i = to_int(args.get("Index"), 1, 1, 10 ** 6)
             if S.queue:
                 S.index = max(1, min(len(S.queue), i)); u, m = S.queue[S.index - 1]
                 threading.Thread(target=play_url, args=(u, m), daemon=True).start(); notify_pq()
@@ -410,8 +477,11 @@ def upnp_action(svc, act, args):
     f = os.path.join(TPL, f"soap_{key}.xml")
     if os.path.exists(f):
         return tread(f"soap_{key}.xml")
-    if re.fullmatch(r"(Get|Browse|List|StreamServices)\w*", act) and not SECRET_ACT.search(act):
+    if (re.fullmatch(r"(Get|Browse|List|StreamServices)\w*", act) and not SECRET_ACT.search(act)
+            and len(json.dumps(a)) <= 256):
         r = proxy_soap(svc, act, args)
+        if r and SECRET_DATA.search(r):
+            log("template discarded (account data)", act); return soap_ok(svc, act)
         if r and "faultcode" not in r and "<Result>Failed" not in r:
             if len(os.listdir(TPL)) < MAX_TEMPLATES: open(f, "w").write(r)
             return patch(r)
@@ -505,8 +575,8 @@ def take_queue(ctx, append=False):
         if re.fullmatch(r"Track\d+", tr.tag or ""):
             u = tr.findtext("URL") or tr.findtext("Url") or ""
             md = tr.findtext("Metadata") or DIDL_EMPTY
-            if u and ALLOWED_URL.match(u): tracks.append((u, md))
-            elif u: log("REJECTED (http/https only)", repr(u)[:200])
+            if u and url_ok(u): tracks.append((u, meta_ok(md)))
+            elif u: log("REJECTED URL", repr(u)[:200])
     cue = 0
     if not tracks and search:
         try:
@@ -525,7 +595,7 @@ def take_queue(ctx, append=False):
     log("queue", name, src, len(tracks), "tracks")
     notify_pq()
     if tracks and not append:   # a real device starts playing right after CreateQueue/ReplaceQueue
-        S.index = max(1, min(len(tracks), int(start or 1)))
+        S.index = to_int(start, 1, 1, len(tracks))
         u, m = S.queue[S.index - 1]
         threading.Thread(target=play_url, args=(u, m, cue), daemon=True).start()
 
@@ -548,6 +618,8 @@ SUBS_FILE = os.path.join(STATE, "subscriptions.json")
 try: SUBS = json.load(open(SUBS_FILE))   # sid → dict(url, svc, seq, exp); survives restarts
 except Exception: SUBS = {}
 SUBS_LOCK = threading.Lock()
+SEQ_LOCK = threading.Lock()
+SUBS_PER_HOST = 4
 
 
 def save_subs():
@@ -567,7 +639,8 @@ def _send(sid, body):
     req = urllib.request.Request(sub["url"], data=lc.encode(), method="NOTIFY",
                                  headers={"CONTENT-TYPE": 'text/xml; charset="utf-8"', "NT": "upnp:event", "NTS": "upnp:propchange",
                                           "SID": sid, "SEQ": str(sub["seq"])})
-    sub["seq"] += 1
+    with SEQ_LOCK:
+        sub["seq"] += 1
     try: urllib.request.urlopen(req, timeout=3).read()
     except Exception as e: log("NOTIFY error", sub["url"], e)
 
@@ -613,6 +686,13 @@ notify_pq = lambda: notify("PQ", pq_body())
 MAX_BODY = 1024 * 1024    # 1 MB per request is plenty for any queue
 
 
+def content_length(headers):
+    """Body length, or None if invalid / chunked (not supported)."""
+    if "chunked" in (headers.get("Transfer-Encoding") or "").lower(): return None
+    v = (headers.get("Content-Length") or "0").strip()
+    return int(v) if v.isdigit() else None
+
+
 class Guarded:
     """At most DEADLINE seconds per connection in total (against trickling peers)."""
     DEADLINE = 30
@@ -632,6 +712,14 @@ class Guarded:
 
     def version_string(self): return "Linux/2.6.21 UPnP/1.0 https 3.0"
 
+    def host_ok(self):
+        """Against DNS rebinding: the Host header must be this PC's IP (with or without port), or absent."""
+        h = (self.headers.get("Host") or "").strip()
+        if not h or h.rsplit(":", 1)[0] == IP: return True
+        log("REJECTED Host header", self.client_address[0], repr(h)[:100])
+        self.close_connection = True; self.send_response(400); self.send_header("Content-Length", "0"); self.end_headers()
+        return False
+
     def log_message(self, fmt, *a):
         # log other peers (e.g. the phone app), not requests from this PC itself
         if self.client_address[0] != IP:
@@ -645,12 +733,25 @@ class LimitedServer(ThreadingHTTPServer):
 
     def __init__(self, *a, **k):
         super().__init__(*a, **k); self._sem = threading.BoundedSemaphore(self.MAX)
+        self._lk = threading.Lock(); self._per = {}
+
+    PER_HOST = 16
 
     def process_request(self, request, client_address):
+        h = client_address[0]
+        with self._lk:
+            if self._per.get(h, 0) >= self.PER_HOST:
+                self.shutdown_request(request); return
+            self._per[h] = self._per.get(h, 0) + 1
         if not self._sem.acquire(blocking=False):
-            self.shutdown_request(request); return
+            self._done(h); self.shutdown_request(request); return
         try: super().process_request(request, client_address)
-        except Exception: self._sem.release(); raise
+        except Exception: self._sem.release(); self._done(h); raise
+
+    def _done(self, h):
+        with self._lk:
+            self._per[h] -= 1
+            if self._per[h] <= 0: self._per.pop(h, None)
 
     def handle_error(self, request, client_address):
         e = sys.exc_info()[1]
@@ -660,7 +761,7 @@ class LimitedServer(ThreadingHTTPServer):
 
     def process_request_thread(self, request, client_address):
         try: super().process_request_thread(request, client_address)
-        finally: self._sem.release()
+        finally: self._sem.release(); self._done(client_address[0])
 
 
 class UPnP(Guarded, BaseHTTPRequestHandler):
@@ -674,6 +775,7 @@ class UPnP(Guarded, BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(body)
 
     def do_GET(self):
+        if not self.host_ok(): return
         p = urlparse(self.path).path
         if p == "/description.xml":
             return self._out(200, tread("description.xml"))
@@ -683,8 +785,10 @@ class UPnP(Guarded, BaseHTTPRequestHandler):
         log("GET unknown", p); self._out(404, "")
 
     def do_POST(self):
-        n = int(self.headers.get("Content-Length", 0) or 0)
-        if n < 0 or n > MAX_BODY: self.close_connection = True; return self._out(413, "")
+        if not self.host_ok(): return
+        n = content_length(self.headers)
+        if n is None: self.close_connection = True; return self._out(400, "")
+        if n > MAX_BODY: self.close_connection = True; return self._out(413, "")
         body = self.rfile.read(n).decode("utf-8", "replace")
         sa = (self.headers.get("SOAPACTION") or self.headers.get("SOAPAction") or "").strip('"')
         svc, _, act = sa.partition("#")
@@ -700,12 +804,15 @@ class UPnP(Guarded, BaseHTTPRequestHandler):
         short = {k: (v[:300] + "…" if v and len(v) > 300 else v) for k, v in args.items()}
         log("UPnP", act, short)
         try:
-            out = upnp_action(svc, act, args)
+            out, code = upnp_action(svc, act, args), 200
+        except UPnPError as e:
+            out, code = soap_fault(e.code, e.desc), 500
         except Exception as e:
-            log("ERROR in", act, repr(e)); out = soap_ok(svc, act)
-        self._out(200, out)
+            log("ERROR in", act, repr(e)); out, code = soap_ok(svc, act), 200
+        self._out(code, out)
 
     def do_SUBSCRIBE(self):
+        if not self.host_ok(): return
         svc = SVC_OF.get(self.path.rstrip("/").split("/")[-1])
         if not svc or not re.fullmatch(r"/upnp/event/\w+/?", urlparse(self.path).path): return self._out(412, "")
         sid = self.headers.get("SID")
@@ -716,8 +823,13 @@ class UPnP(Guarded, BaseHTTPRequestHandler):
                   if urlparse(u).scheme == "http" and urlparse(u).hostname == self.client_address[0]]
             save_subs()   # drops expired subscriptions
             if not cb or len(SUBS) >= 64: return self._out(412, "")
-            sid = "uuid:" + str(uuid.uuid4()); SUBS[sid] = {"url": cb[0], "svc": svc, "seq": 0, "exp": time.time() + 1800}
-            for old in [k for k, v in SUBS.items() if v["url"] == cb[0] and v["svc"] == svc and k != sid]: SUBS.pop(old, None)
+            host = self.client_address[0]
+            # one subscription per callback; at most SUBS_PER_HOST per host and service (oldest dropped)
+            for old in [k for k, v in SUBS.items() if v["url"] == cb[0] and v["svc"] == svc]: SUBS.pop(old, None)
+            mine = sorted((v["exp"], k) for k, v in SUBS.items() if v.get("host") == host and v["svc"] == svc)
+            for _, k in mine[:max(0, len(mine) - SUBS_PER_HOST + 1)]: SUBS.pop(k, None)
+            sid = "uuid:" + str(uuid.uuid4())
+            SUBS[sid] = {"url": cb[0], "svc": svc, "seq": 0, "exp": time.time() + 1800, "host": host}
             save_subs()
             log("SUBSCRIBE", svc, cb[0])
             body = {"AVT": avt_body(True), "RCS": rcs_body(), "PQ": pq_body()}.get(svc)
@@ -725,7 +837,9 @@ class UPnP(Guarded, BaseHTTPRequestHandler):
         self._out(200, "", extra={"SID": sid, "TIMEOUT": "Second-1800"})
 
     def do_UNSUBSCRIBE(self):
-        SUBS.pop(self.headers.get("SID", ""), None); save_subs(); self._out(200, "")
+        sid = self.headers.get("SID", "")
+        if sid not in SUBS or SUBS[sid].get("host") not in (None, self.client_address[0]): return self._out(412, "")
+        SUBS.pop(sid, None); save_subs(); self._out(200, "")
 
 
 # ---------------------------------------------------------------- HTTPS (httpapi.asp)
@@ -755,10 +869,10 @@ def httpapi(cmd):
         if lc.startswith("setplayercmd:"):
             a = c.split(":", 1)[1]
             if a.startswith("vol:"):
-                v = a[4:]; S.vol = max(0, min(100, S.vol + (2 if v == "+" else -2 if v == "-" else 0))) if v in "+-" else max(0, min(100, int(v)))
+                v = a[4:]; S.vol = max(0, min(100, S.vol + (2 if v == "+" else -2))) if v in ("+", "-") else to_int(v, S.vol, 0, 100)
                 MPV.cmd("set_property", "volume", 0 if S.mute else S.vol); notify_rcs(); return "OK"
             if a.startswith("mute:"):
-                S.mute = int(a[5:] or 0); MPV.cmd("set_property", "volume", 0 if S.mute else S.vol); notify_rcs(); return "OK"
+                S.mute = to_int(a[5:], 0, 0, 1); MPV.cmd("set_property", "volume", 0 if S.mute else S.vol); notify_rcs(); return "OK"
             if a in ("pause", "onepause") and S.transport == "PLAYING":
                 MPV.cmd("set_property", "pause", True); S.transport = "PAUSED_PLAYBACK"; notify_avt(); return "OK"
             if a in ("resume", "onepause"):
@@ -766,17 +880,17 @@ def httpapi(cmd):
             if a == "stop":
                 MPV.cmd("stop"); S.transport = "STOPPED"; notify_avt(); return "OK"
             if a.startswith("seek:"):
-                MPV.cmd("seek", int(a[5:]), "absolute"); return "OK"
+                MPV.cmd("seek", to_int(a[5:], 0, 0, 10 ** 6), "absolute"); return "OK"
             if a.startswith("play:") or a.startswith("playlist:"):
                 url = unquote(a.split(":", 1)[1])
-                if not ALLOWED_URL.match(url):
-                    log("REJECTED (http/https only)", repr(url)[:200]); return "Failed"
+                if not url_ok(url):
+                    log("REJECTED URL", repr(url)[:200]); return "Failed"
                 S.queue = [(url, DIDL_EMPTY)]; S.index = 1
                 threading.Thread(target=play_url, args=(url, DIDL_EMPTY), daemon=True).start(); return "OK"
             if a in ("next", "prev"):
                 upnp_action("", "Next" if a == "next" else "Previous", {}); return "OK"
             if a.startswith("loopmode:"):
-                S.loop = int(a.split(":")[1]); return "OK"
+                S.loop = to_int(a.split(":")[1], S.loop, 0, 5); return "OK"
             return "OK"
         if lc == "getmaxvolume":
             return "100"
@@ -794,6 +908,8 @@ def httpapi(cmd):
     except Exception as e:
         log("template fetch failed", c, e); return "unknown command"
     log("template fetched", c)
+    if SECRET_DATA.search(r):
+        log("template discarded (account data)", c); return "unknown command"
     if r.strip() in ("", "Failed", "unknown command"):
         if len(NEG_CACHE) < 500: NEG_CACHE[c] = r      # remember failures in memory only
     elif len(os.listdir(TPL)) < MAX_TEMPLATES:
@@ -817,14 +933,16 @@ class Api(Guarded, BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(b)
 
     def do_GET(self):
+        if not self.host_ok(): return
         if urlparse(self.path).path.endswith("httpapi.asp"): return self._cmd()
         log("HTTPS GET unknown", self.path); self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers()
 
     def do_POST(self):
-        n = int(self.headers.get("Content-Length", 0) or 0)
-        if n < 0 or n > MAX_BODY:
+        if not self.host_ok(): return
+        n = content_length(self.headers)
+        if n is None or n > MAX_BODY:
             self.close_connection = True
-            self.send_response(413); self.send_header("Content-Length", "0"); self.end_headers(); return
+            self.send_response(400 if n is None else 413); self.send_header("Content-Length", "0"); self.end_headers(); return
         b = self.rfile.read(n).decode("utf-8", "replace")
         log("HTTPS POST", self.path, b[:500]); return self._cmd(b)
 
@@ -850,11 +968,16 @@ SEEN = set()
 
 
 def ssdp_loop():
-    rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-    rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-    rx.bind(("", 1900))
-    rx.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton(SSDP_ADDR[0]) + socket.inet_aton(IP))
+    while True:
+        try:
+            rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)   # other UPnP software may also listen on 1900
+            rx.bind(("", 1900))
+            rx.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton(SSDP_ADDR[0]) + socket.inet_aton(IP))
+            break
+        except OSError as e:
+            log("SSDP setup failed, retrying in 10 s", repr(e)); time.sleep(10)
     tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     while True:
         try: ssdp_once(rx, tx)
@@ -902,8 +1025,9 @@ def main():
     if not os.path.exists(cert):
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650", "-subj", "/CN=speaker-twin",
                         "-keyout", key, "-out", cert], check=True, capture_output=True)
-    up = LimitedServer(("0.0.0.0", UPNP_PORT), UPnP)
-    api = LimitedServer(("0.0.0.0", HTTPS_PORT), Api)
+    # only on the LAN address (not VPN/docker interfaces)
+    up = LimitedServer((IP, UPNP_PORT), UPnP)
+    api = LimitedServer((IP, HTTPS_PORT), Api)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(cert, key)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     api.socket = ctx.wrap_socket(api.socket, server_side=True, do_handshake_on_connect=False)

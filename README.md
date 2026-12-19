@@ -28,13 +28,14 @@ templates taken from a WiiM Amp Ultra (firmware Linkplay.5.2.833833).
 - Python ≥ 3.9 (standard library only), `mpv`, `openssl`, `curl`
 - **A real WiiM device in the same network.** speaker-twin answers the app with recorded responses of your own
   device (`fetch-templates.sh`), so you need one WiiM device once. It is only read from, never changed.
-- Port 443 and 59152 free on the PC (the apps expect them)
-- The user whose PipeWire is used must be logged in (desktop session or autologin)
-
-Debian/Ubuntu/Mint:
+- Ports 443/tcp and 59152/tcp free on the PC (the apps expect them), see [Ports and firewall](#ports-and-firewall)
+- A fixed IP for the PC (DHCP reservation in your router): the address is announced at start-up
+- The WiiM device the templates come from should stay reachable (missing read-only answers are fetched from it)
 
 ```bash
-sudo apt install mpv avahi-daemon avahi-utils openssl curl python3
+sudo apt install mpv avahi-daemon avahi-utils openssl curl python3            # Debian / Ubuntu / Mint
+sudo dnf install mpv avahi avahi-tools openssl curl python3                    # Fedora
+sudo pacman -S --needed mpv avahi openssl curl python && sudo systemctl enable --now avahi-daemon   # Arch
 ```
 
 ## Install
@@ -49,9 +50,39 @@ cd speaker-twin
 `install.sh` ends with a check; all lines ✓ means it works. The PC now appears in the WiiM Home app.
 
 - Check again: `./install.sh --check`
-- Rename: run `./install.sh --name "New name"` again
+- Rename: run `./install.sh --name "New name"` again (without `--name` the installed name is kept)
 - Uninstall: `./install.sh --remove` (then delete the folder)
 - New templates (e.g. after a firmware update of your WiiM): `./fetch-templates.sh <IP> --replace`, then `./install.sh`
+- Update: `git pull`, then `./install.sh`
+
+The service starts with the system; it starts your user's service manager so PipeWire is available even before you
+log in. Sound goes to your default PipeWire output.
+
+### Ports and firewall
+
+| Port | Used for |
+| --- | --- |
+| 443/tcp | HTTPS API (`httpapi.asp`) |
+| 59152/tcp | UPnP control and events |
+| 1900/udp | SSDP discovery |
+| 5353/udp | mDNS (Avahi) |
+
+If a firewall is active (e.g. firewalld on Fedora, ufw), open these for your LAN, e.g.
+`sudo firewall-cmd --permanent --add-port={443,59152}/tcp --add-port=1900/udp --add-service=mdns && sudo firewall-cmd --reload`.
+If port 443 is already used (a web server, Docker), the service keeps restarting: free the port — the WiiM apps
+always use 443, so `SPEAKER_TWIN_HTTPS` (below) only helps for testing.
+
+### Settings
+
+`--name` and `--source` are options of `install.sh` (kept on later runs). The others go into the systemd unit
+(`sudo systemctl edit speaker-twin`, `[Service]` → `Environment=…`):
+
+| Variable | Meaning |
+| --- | --- |
+| `SPEAKER_TWIN_NAME` | device name — `install.sh --name "…"` |
+| `SPEAKER_TWIN_SOURCE` | IP of the real WiiM device to fetch missing read-only answers from (default: the template device) — `install.sh --source <IP>`. It also selects the network interface: speaker-twin uses the PC address that routes to it |
+| `SPEAKER_TWIN_VOL` | force a start volume (0–100); default: the last volume |
+| `SPEAKER_TWIN_HTTPS` | HTTPS port (default 443) |
 
 ## The WiiM Home app on Linux
 
@@ -75,10 +106,15 @@ see the community projects [clauded/wha-linux](https://github.com/clauded/wha-li
 - Runs as your user with only `CAP_NET_BIND_SERVICE` (for port 443). The systemd unit hides your home directory except
   this folder (read-only) and `templates/`, `state/`, `/run/user/<uid>`; system read-only, syscall filter.
   `systemd-analyze security speaker-twin` rates it OK.
-- Plays only `http(s)` URLs; mpv runs without config, scripts or yt-dlp.
-- Limits request size (1 MB), connection time (30 s), concurrent connections (48) and event subscriptions (64);
-  events are only sent back to the subscriber's own address; TLS ≥ 1.2.
-- Like any UPnP renderer, **everybody in your LAN can control it.** Do not expose it to the internet.
+- Listens only on the LAN address (not on VPN or container interfaces); checks the `Host` header (against DNS rebinding).
+- Accepts only `http(s)` URLs whose host is not loopback/link-local; mpv runs without config, scripts or yt-dlp.
+  Note that mpv follows entries of `.m3u`/`.pls` playlists by itself.
+- Limits request size (1 MB), metadata (64 KB), connection time (30 s), connections (48, 16 per host) and event
+  subscriptions (64, 4 per host and service); events go only to the subscriber's own address; TLS ≥ 1.2.
+- Forwards only read-only requests to your WiiM device, never account requests; answers that look like account data
+  are discarded. Control characters are escaped in the log.
+- Like any UPnP renderer, **every device in your LAN can control it and make it fetch URLs.** Do not expose it to
+  the internet.
 - `templates/` and `state/` contain identifiers of your WiiM device and a TLS key — they are git-ignored; do not share them.
 
 ## Troubleshooting
@@ -90,6 +126,8 @@ see the community projects [clauded/wha-linux](https://github.com/clauded/wha-li
 | Selected, but silent | `pw-dump` / `pactl list sink-inputs` shows `mpv`? App volume at 0? System volume? |
 | A station does not start | `grep -E 'PLAY|REJECTED|resolv' state/speaker-twin.log \| tail` |
 | After a restart the app shows "No Music Selected" | expected — the queue is not kept; pick the station again |
+| Service keeps restarting | `journalctl -u speaker-twin` — port 443 in use? templates missing? |
+| Wrong network interface / IP | `./install.sh --source <IP of a WiiM device in the right network>` |
 
 `state/speaker-twin.log` records every request (rotated at 5 MB). `VISIT` lines show other devices talking to it.
 

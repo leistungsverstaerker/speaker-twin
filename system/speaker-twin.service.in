@@ -2,14 +2,16 @@
 Description=speaker-twin (this PC as a playback device in the WiiM Home app)
 Documentation=file://@DIR@/README.md
 After=network-online.target user@@UID@.service
-Wants=network-online.target
+# starts the user's service manager (and with it PipeWire) even before anyone logs in
+Wants=network-online.target user@@UID@.service
 
 [Service]
 User=@USER@
 Group=@GROUP@
 WorkingDirectory=@DIR@
-Environment=XDG_RUNTIME_DIR=/run/user/@UID@ PATH=/usr/local/bin:/usr/bin:/bin
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment="SPEAKER_TWIN_NAME=@NAME@"
+Environment="SPEAKER_TWIN_SOURCE=@SOURCE@"
 # wait for the user's PipeWire (the user must be logged in, e.g. autologin)
 ExecStartPre=/bin/sh -c 'for i in $(seq 120); do [ -S /run/user/@UID@/pipewire-0 ] && exit 0; sleep 2; done; exit 1'
 ExecStart=/usr/bin/python3 -I -W ignore @DIR@/speaker_twin.py
@@ -40,7 +42,7 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 UMask=0077
 MemoryMax=768M
-TasksMax=256
+TasksMax=512
 TimeoutStartSec=300
 Restart=on-failure
 RestartSec=10
