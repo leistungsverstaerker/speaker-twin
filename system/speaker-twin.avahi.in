@@ -1,0 +1,15 @@
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<!-- speaker-twin: announced like a real WiiM device (_linkplay._tcp); the phone app needs this -->
+<service-group>
+  <name>@NAME@</name>
+  <service protocol="ipv4">
+    <type>_linkplay._tcp</type>
+    <port>59152</port>
+    <txt-record>bootid=@BOOTID@</txt-record>
+    <txt-record>upnp=1.0.0</txt-record>
+    <txt-record>security=https 3.0</txt-record>
+    <txt-record>MAC=@MAC@</txt-record>
+    <txt-record>uuid=uuid:@UUIDD@</txt-record>
+  </service>
+</service-group>

@@ -1,0 +1,7 @@
+# identifiers of your own WiiM device — never publish
+/templates/
+/templates.old-*/
+# runtime data: log, TLS key, volume, subscriptions
+/state/
+__pycache__/
+*.pyc
