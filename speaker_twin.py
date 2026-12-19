@@ -221,26 +221,34 @@ MPV = Mpv()
 
 
 ALLOWED_URL = re.compile(r"^https?://[^\s]+$", re.I)
-_HOST_OK = {}
+_HOST_OK = {}   # host → (ok, expires)
+
+
+def _resolve(host, out):
+    try: out.extend(ai[4][0] for ai in socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP))
+    except Exception: pass
 
 
 def url_ok(url):
-    """Only http(s) URLs whose host is not loopback/link-local/unspecified/multicast (this PC's LAN IP is allowed:
-    the WiiM Home desktop app serves local music from it). mpv itself may still follow .m3u/.pls entries."""
+    """Only http(s) URLs whose host resolves (within 3 s) and is not loopback/link-local/unspecified/multicast.
+    This PC's LAN IP is allowed: the WiiM Home desktop app serves local music from it.
+    Never call this while holding S.lock (DNS may be slow). mpv itself may still follow .m3u/.pls entries."""
     if not ALLOWED_URL.match(url or ""): return False
     try: host = urlparse(url).hostname
     except ValueError: return False
     if not host: return False
-    if host not in _HOST_OK:
-        try:
-            addrs = {ai[4][0] for ai in socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)}
-            bad = any(a.is_loopback or a.is_link_local or a.is_unspecified or a.is_multicast
-                      for a in (ipaddress.ip_address(x.split("%")[0]) for x in addrs))
-        except Exception:
-            bad = False   # unresolvable now: let mpv try (and fail)
-        if len(_HOST_OK) > 1000: _HOST_OK.clear()
-        _HOST_OK[host] = not bad
-    return _HOST_OK[host]
+    hit = _HOST_OK.get(host)
+    if hit and hit[1] > time.monotonic(): return hit[0]
+    addrs = []
+    t = threading.Thread(target=_resolve, args=(host, addrs), daemon=True); t.start(); t.join(3)
+    try:
+        ok = bool(addrs) and not any(a.is_loopback or a.is_link_local or a.is_unspecified or a.is_multicast
+                                     for a in (ipaddress.ip_address(x.split("%")[0]) for x in addrs))
+    except ValueError:
+        ok = False
+    if len(_HOST_OK) > 1000: _HOST_OK.clear()
+    _HOST_OK[host] = (ok, time.monotonic() + 300)
+    return ok
 
 
 def play_url(url, meta=None, start=0):
@@ -346,7 +354,7 @@ def meta_ok(md):
 
 
 def didl_field(didl, tag):
-    m = re.search(rf"<{tag}(?:\s[^>]*)?>([^<]*)</{tag}>", html.unescape(didl or ""))
+    m = re.search(rf"<{tag}(?:\s[^<>]*)?>([^<]*)</{tag}>", html.unescape(didl or ""))
     return m.group(1).strip() if m else ""
 
 
@@ -386,6 +394,8 @@ MAX_TEMPLATES = 300
 def upnp_action(svc, act, args):
     if act in QUEUE_ACTS:   # may need the network (resolve a station) → not under S.lock
         take_queue(args.get("QueueContext", ""), append=act.startswith("Append")); return soap_ok(svc, act)
+    if act == "SetAVTransportURI":   # URL check may need DNS → before taking S.lock
+        args["_ok"] = url_ok(args.get("CurrentURI", ""))
     if act == "GetUserInfo":
         info = USER_INFO.get(args.get("AccountSource") or args.get("ServiceName") or "", {"msg": "not login"})
         return soap_ok(svc, act, "<Result>" + html.escape(json.dumps(info)) + "</Result>")
@@ -427,9 +437,9 @@ def upnp_action(svc, act, args):
                 x = set_tag(x, t, v)
             return x
         if act == "SetAVTransportURI":
-            if not url_ok(args.get("CurrentURI", "")):
+            if not args.get("_ok"):
                 log("REJECTED URL", repr(args.get("CurrentURI", ""))[:200])
-                S.uri = ""; S.queue = []; S.index = 0; S.transport = "STOPPED"
+                MPV.cmd("stop"); S.uri = ""; S.queue = []; S.index = 0; S.transport = "STOPPED"; notify_avt(full=True)
                 raise UPnPError(716, "Resource not found")
             S.uri = args.get("CurrentURI", ""); S.meta = meta_ok(args.get("CurrentURIMetaData"))
             S.queue = [(S.uri, S.meta)]; S.index = 1; S.medium = "UPNP"; S.source = ""; S.transport = "STOPPED"
@@ -629,6 +639,11 @@ def save_subs():
         atomic_json(SUBS_FILE, dict(SUBS))
 
 
+def callback_ok(u, peer):
+    try: p = urlparse(u); return p.scheme == "http" and p.hostname == peer
+    except ValueError: return False
+
+
 SVC_OF = {"rendertransport1": "AVT", "rendercontrol1": "RCS", "PlayQueue1": "PQ", "renderconnmgr1": "CM", "QPlay1": "QP"}
 
 
@@ -636,11 +651,11 @@ def _send(sid, body):
     sub = SUBS.get(sid)
     if not sub: return
     lc = f'<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"><e:property><LastChange>{html.escape(body)}</LastChange></e:property></e:propertyset>'
+    with SEQ_LOCK:
+        seq = sub["seq"]; sub["seq"] += 1
     req = urllib.request.Request(sub["url"], data=lc.encode(), method="NOTIFY",
                                  headers={"CONTENT-TYPE": 'text/xml; charset="utf-8"', "NT": "upnp:event", "NTS": "upnp:propchange",
-                                          "SID": sid, "SEQ": str(sub["seq"])})
-    with SEQ_LOCK:
-        sub["seq"] += 1
+                                          "SID": sid, "SEQ": str(seq)})
     try: urllib.request.urlopen(req, timeout=3).read()
     except Exception as e: log("NOTIFY error", sub["url"], e)
 
@@ -715,7 +730,7 @@ class Guarded:
     def host_ok(self):
         """Against DNS rebinding: the Host header must be this PC's IP (with or without port), or absent."""
         h = (self.headers.get("Host") or "").strip()
-        if not h or h.rsplit(":", 1)[0] == IP: return True
+        if not h or h.rsplit(":", 1)[0].lower().rstrip(".") in OWN_HOSTS: return True
         log("REJECTED Host header", self.client_address[0], repr(h)[:100])
         self.close_connection = True; self.send_response(400); self.send_header("Content-Length", "0"); self.end_headers()
         return False
@@ -724,6 +739,10 @@ class Guarded:
         # log other peers (e.g. the phone app), not requests from this PC itself
         if self.client_address[0] != IP:
             log("VISIT", self.client_address[0], self.headers.get("User-Agent", "") if self.headers else "", fmt % a)
+
+
+_hn = socket.gethostname().lower()
+OWN_HOSTS = {IP, _hn, _hn + ".local", _hn.split(".")[0] + ".local"}
 
 
 class LimitedServer(ThreadingHTTPServer):
@@ -740,7 +759,7 @@ class LimitedServer(ThreadingHTTPServer):
     def process_request(self, request, client_address):
         h = client_address[0]
         with self._lk:
-            if self._per.get(h, 0) >= self.PER_HOST:
+            if self._per.get(h, 0) >= self.PER_HOST and h != IP:   # this PC (desktop app) is exempt
                 self.shutdown_request(request); return
             self._per[h] = self._per.get(h, 0) + 1
         if not self._sem.acquire(blocking=False):
@@ -819,8 +838,7 @@ class UPnP(Guarded, BaseHTTPRequestHandler):
         if sid and sid in SUBS:
             SUBS[sid]["exp"] = time.time() + 1800; save_subs()
         else:
-            cb = [u for u in re.findall(r"<([^>]+)>", self.headers.get("CALLBACK", ""))
-                  if urlparse(u).scheme == "http" and urlparse(u).hostname == self.client_address[0]]
+            cb = [u for u in re.findall(r"<([^>]+)>", self.headers.get("CALLBACK", "")) if callback_ok(u, self.client_address[0])]
             save_subs()   # drops expired subscriptions
             if not cb or len(SUBS) >= 64: return self._out(412, "")
             host = self.client_address[0]
@@ -852,6 +870,9 @@ NEG_CACHE = {}
 def httpapi(cmd):
     c = cmd.strip()
     lc = c.lower()
+    play_ok = None
+    if lc.startswith(("setplayercmd:play:", "setplayercmd:playlist:")):   # DNS check outside S.lock
+        play_ok = url_ok(unquote(c.split(":", 2)[2]))
     with S.lock:
         if lc == "getstatusex" or lc == "getstatus":
             return status_json()
@@ -883,7 +904,7 @@ def httpapi(cmd):
                 MPV.cmd("seek", to_int(a[5:], 0, 0, 10 ** 6), "absolute"); return "OK"
             if a.startswith("play:") or a.startswith("playlist:"):
                 url = unquote(a.split(":", 1)[1])
-                if not url_ok(url):
+                if not play_ok:
                     log("REJECTED URL", repr(url)[:200]); return "Failed"
                 S.queue = [(url, DIDL_EMPTY)]; S.index = 1
                 threading.Thread(target=play_url, args=(url, DIDL_EMPTY), daemon=True).start(); return "OK"

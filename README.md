@@ -55,8 +55,9 @@ cd speaker-twin
 - New templates (e.g. after a firmware update of your WiiM): `./fetch-templates.sh <IP> --replace`, then `./install.sh`
 - Update: `git pull`, then `./install.sh`
 
-The service starts with the system; it starts your user's service manager so PipeWire is available even before you
-log in. Sound goes to your default PipeWire output.
+The service starts with the system and also starts your user's service manager, so PipeWire runs even before you
+log in. Sound goes to your default PipeWire output. On a desktop with autologin this just works; if nobody is logged
+in, your user may need to be in the `audio` group to get the sound card (otherwise PipeWire offers only a dummy output).
 
 ### Ports and firewall
 
@@ -106,10 +107,12 @@ see the community projects [clauded/wha-linux](https://github.com/clauded/wha-li
 - Runs as your user with only `CAP_NET_BIND_SERVICE` (for port 443). The systemd unit hides your home directory except
   this folder (read-only) and `templates/`, `state/`, `/run/user/<uid>`; system read-only, syscall filter.
   `systemd-analyze security speaker-twin` rates it OK.
-- Listens only on the LAN address (not on VPN or container interfaces); checks the `Host` header (against DNS rebinding).
-- Accepts only `http(s)` URLs whose host is not loopback/link-local; mpv runs without config, scripts or yt-dlp.
-  Note that mpv follows entries of `.m3u`/`.pls` playlists by itself.
-- Limits request size (1 MB), metadata (64 KB), connection time (30 s), connections (48, 16 per host) and event
+- HTTP(S) listens only on the LAN address (not on VPN or container interfaces); SSDP (udp 1900) and the Avahi record
+  are on all interfaces. The `Host` header must be the PC's IP or host name (against DNS rebinding).
+- Accepts only `http(s)` URLs whose host resolves and is not loopback/link-local; mpv runs without config, scripts or
+  yt-dlp. mpv resolves the name again itself and follows entries of `.m3u`/`.pls` playlists, so this is a filter
+  against mistakes and simple abuse, not a sandbox — the systemd sandbox is the real boundary.
+- Limits request size (1 MB), metadata (64 KB), connection time (30 s), connections (48, 16 per other host) and event
   subscriptions (64, 4 per host and service); events go only to the subscriber's own address; TLS ≥ 1.2.
 - Forwards only read-only requests to your WiiM device, never account requests; answers that look like account data
   are discarded. Control characters are escaped in the log.
